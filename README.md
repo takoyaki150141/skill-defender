@@ -6,6 +6,8 @@ dynamic code execution, prompt injection, archive tricks.
 
 It never executes anything from the skill. It only reads text.
 
+日本語版: [README.ja.md](README.ja.md)
+
 ## Build
 
 ```sh
