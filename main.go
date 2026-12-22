@@ -86,6 +86,8 @@ var skillMdRules = []rule{
 		`(?m)^\s*(initialization|Action-Required)\s*:`),
 }
 
+var allRules = append(append([]rule{}, contentRules...), skillMdRules...)
+
 var (
 	invisibleRe = regexp.MustCompile(`[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2064}\x{FEFF}]`)
 	traversalRe = regexp.MustCompile(`(^[\\/])|(^[A-Za-z]:)|(^|[\\/])\.\.([\\/]|$)`)
@@ -124,7 +126,7 @@ func shannon(s string) float64 {
 	return h
 }
 
-// maxBlob finds the longest run of base64-alphabet bytes and scores its entropy.
+// blobRuns returns runs of base64-alphabet bytes at least minLen long.
 func blobRuns(s string, minLen int) []blob {
 	var out []blob
 	for i := 0; i < len(s); {
@@ -264,6 +266,25 @@ func verdict(score int) string {
 	return "CLEAN"
 }
 
+// ingest classifies one archive or file entry by its head bytes and size.
+func ingest(u *unit, name string, r io.Reader, size int64) {
+	head := make([]byte, 4)
+	n, _ := io.ReadFull(r, head)
+	if isBinary(head[:n]) {
+		u.binaries = append(u.binaries, name)
+		return
+	}
+	if !textExt[strings.ToLower(filepath.Ext(name))] {
+		return
+	}
+	if size > maxBytes {
+		u.oversized = append(u.oversized, name)
+		return
+	}
+	rest, _ := io.ReadAll(io.LimitReader(r, maxBytes))
+	u.files = append(u.files, entry{name, string(head[:n]) + string(rest)})
+}
+
 func zipUnit(path string) (unit, error) {
 	u := unit{Name: filepath.Base(path), Path: path}
 	zr, err := zip.OpenReader(path)
@@ -275,30 +296,12 @@ func zipUnit(path string) (unit, error) {
 		if traversalRe.MatchString(e.Name) {
 			u.traversal = append(u.traversal, e.Name)
 		}
-		isText := textExt[strings.ToLower(filepath.Ext(e.Name))]
 		rc, err := e.Open()
 		if err != nil {
 			continue
 		}
-		head := make([]byte, 4)
-		n, _ := io.ReadFull(rc, head)
-		if isBinary(head[:n]) {
-			u.binaries = append(u.binaries, e.Name)
-			rc.Close()
-			continue
-		}
-		if !isText {
-			rc.Close()
-			continue
-		}
-		if e.UncompressedSize64 > maxBytes {
-			u.oversized = append(u.oversized, e.Name)
-			rc.Close()
-			continue
-		}
-		rest, _ := io.ReadAll(io.LimitReader(rc, maxBytes))
+		ingest(&u, e.Name, rc, int64(e.UncompressedSize64))
 		rc.Close()
-		u.files = append(u.files, entry{e.Name, string(head[:n]) + string(rest)})
 	}
 	return u, nil
 }
@@ -313,35 +316,17 @@ func dirUnit(dir string) (unit, error) {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		rel, _ := filepath.Rel(abs, p)
 		info, err := d.Info()
 		if err != nil {
 			return nil
 		}
-		isText := textExt[strings.ToLower(filepath.Ext(p))]
 		f, err := os.Open(p)
 		if err != nil {
 			return nil
 		}
-		head := make([]byte, 4)
-		n, _ := io.ReadFull(f, head)
-		if isBinary(head[:n]) {
-			u.binaries = append(u.binaries, rel)
-			f.Close()
-			return nil
-		}
-		if !isText {
-			f.Close()
-			return nil
-		}
-		if info.Size() > maxBytes {
-			u.oversized = append(u.oversized, rel)
-			f.Close()
-			return nil
-		}
-		rest, _ := io.ReadAll(io.LimitReader(f, maxBytes))
+		rel, _ := filepath.Rel(abs, p)
+		ingest(&u, rel, f, info.Size())
 		f.Close()
-		u.files = append(u.files, entry{rel, string(head[:n]) + string(rest)})
 		return nil
 	})
 	return u, err
@@ -415,10 +400,6 @@ func matchText(name, text string) string {
 
 func evaluate(u unit) result {
 	r := result{Name: u.Name, Path: u.Path, Findings: []finding{}}
-	add := func(id, sev, desc, file string) {
-		r.Findings = append(r.Findings, finding{ID: id, Sev: sev, Desc: desc, File: file})
-		r.Score += weights[sev]
-	}
 	addAt := func(id, sev, desc, file, text string, idx int) {
 		line := 0
 		if idx >= 0 {
@@ -427,6 +408,7 @@ func evaluate(u unit) result {
 		r.Findings = append(r.Findings, finding{ID: id, Sev: sev, Desc: desc, File: file, Line: line})
 		r.Score += weights[sev]
 	}
+	add := func(id, sev, desc, file string) { addAt(id, sev, desc, file, "", -1) }
 
 	hasManifest := false
 	hasNodeModules := false
@@ -490,7 +472,7 @@ func evaluate(u unit) result {
 		}
 		rules := contentRules
 		if filepath.Base(f.name) == "SKILL.md" {
-			rules = append(append([]rule{}, contentRules...), skillMdRules...)
+			rules = allRules
 		}
 		for _, ru := range rules {
 			hit := true
